@@ -11,6 +11,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, LinkPreviewOptions
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 import logging
 from dotenv import load_dotenv
@@ -163,16 +164,33 @@ async def main():
     dp.shutdown.register(on_shutdown)
 
     if WEBHOOK_URL:
+        # 🔥 Правильная настройка вебхуков для aiogram 3.x + aiohttp
         app = web.Application()
-        webhook_requests_handler = await dp.feed_webhook_update(bot, app=app)
-        app.router.add_post("/webhook", webhook_requests_handler)
+        
+        # Создаём обработчик запросов от Telegram
+        webhook_handler = SimpleRequestHandler(
+            dispatcher=dp,
+            bot=bot,
+            secret_token=None  # Можно добавить секрет для безопасности
+        )
+        webhook_handler.register(app, path="/webhook")
+        
+        # Подключаем приложение к диспетчеру
+        setup_application(app, dp, bot=bot)
+        
+        # Запускаем сервер
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
-        logging.info(f"✅ Сервер запущен на порту {PORT}")
+        
+        logging.info(f"✅ Webhook server running on port {PORT}")
+        
+        # Держим сервер запущенным
         await asyncio.Event().wait()
     else:
+        # 📡 Локальный запуск через polling
+        logging.info("📡 Running in polling mode (local)")
         await dp.start_polling(bot)
 
 if __name__ == "__main__":
