@@ -50,60 +50,83 @@ def set_user_lang(chat_id, lang):
         conn.commit()
 
 def get_or_fetch_news(date_str, lang, offset=0, limit=10):
+    logging.info(f"🔍 Запрос новостей: date={date_str}, lang={lang}, offset={offset}, limit={limit}")
+    
+    # 1. Пробуем взять из БД
     with sqlite3.connect(DB_PATH) as conn:
-        # Сначала пробуем взять из БД
         rows = conn.execute(
             "SELECT title, link, source, translated FROM news WHERE pub_date=? AND lang=? ORDER BY id DESC LIMIT ? OFFSET ?",
             (date_str, lang, limit, offset)
         ).fetchall()
+        logging.info(f"📦 Найдено в БД: {len(rows)} новостей")
         if rows:
             return rows
 
-    # Если в БД пусто — фетчим из RSS
+    # 2. Если в БД пусто — фетчим из RSS
+    logging.info(f"📡 БД пуста, загружаю из RSS...")
     news_data = []
+    
     for feed_url in RSS_FEEDS:
         try:
+            logging.info(f"🔗 Парсю фид: {feed_url}")
             feed = feedparser.parse(feed_url)
             source = feed.feed.title or "Unknown"
-            for entry in feed.entries[:10]:
-                title = entry.get("title", "")
+            
+            for entry in feed.entries[:5]:  # берём по 5 с каждого, чтобы не долго
+                title = entry.get("title", "No title")
                 link = entry.get("link", "")
                 pub = entry.get("published", "")
+                
+                # Парсим дату
                 try:
-                    pub_date = date_parser.parse(pub).strftime("%Y-%m-%d")
-                except:
+                    dt = date_parser.parse(pub)
+                    pub_date = dt.strftime("%Y-%m-%d")
+                except Exception as e:
+                    logging.warning(f"⚠️ Не распарсил дату '{pub}': {e}")
                     pub_date = date.today().isoformat()
                 
+                logging.info(f"📅 Статья: '{title[:40]}...', дата={pub_date}, нужная={date_str}")
+                
+                # Фильтруем по дате
                 if pub_date != date_str:
+                    logging.debug(f"⏭️ Пропускаю: дата не совпадает")
                     continue
                     
                 summary = entry.get("summary", "")[:250]
 
-                # 🔥 ФИКС: если язык совпадает — не переводим
+                # Перевод (или нет, если язык совпадает)
                 if lang == "en":
                     t_title = title
                     t_sum = summary
+                    logging.info(f"✅ EN: беру как есть")
                 else:
                     try:
                         tr = GoogleTranslator(source="auto", target=lang)
                         t_title = tr.translate(title)
                         t_sum = tr.translate(summary) if summary else t_title
+                        logging.info(f"✅ Переведено на {lang}")
                     except Exception as e:
-                        logging.warning(f"Translation error: {e}")
+                        logging.warning(f"⚠️ Ошибка перевода: {e}")
                         t_title, t_sum = title, summary
 
-                # Сохраняем в БД (INSERT OR IGNORE защитит от дублей)
-                with sqlite3.connect(DB_PATH) as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO news (title, link, source, pub_date, original, translated, lang) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (title, link, source, pub_date, summary, f"{t_title}|||{t_sum}", lang)
-                    )
+                # Сохраняем в БД
+                try:
+                    with sqlite3.connect(DB_PATH) as conn:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO news (title, link, source, pub_date, original, translated, lang) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (title, link, source, pub_date, summary, f"{t_title}|||{t_sum}", lang)
+                        )
+                    logging.info(f"💾 Сохранено в БД")
+                except Exception as e:
+                    logging.error(f"❌ Ошибка сохранения: {e}")
                 
                 news_data.append((t_title, link, source, f"{t_title}|||{t_sum}"))
-                time.sleep(0.5)  # пауза, чтобы не блокировали
+                time.sleep(0.3)
+                
         except Exception as e:
-            logging.error(f"Feed error: {e}")
+            logging.error(f"❌ Ошибка с фидом {feed_url}: {e}")
     
+    logging.info(f"🎯 Итого загружено: {len(news_data)} новостей")
     return news_data
 
 @router.message(Command("start"))
