@@ -51,10 +51,15 @@ def set_user_lang(chat_id, lang):
 
 def get_or_fetch_news(date_str, lang, offset=0, limit=10):
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT title, link, source, translated FROM news WHERE pub_date=? AND lang=? ORDER BY id DESC LIMIT ? OFFSET ?", (date_str, lang, limit, offset)).fetchall()
+        # Сначала пробуем взять из БД
+        rows = conn.execute(
+            "SELECT title, link, source, translated FROM news WHERE pub_date=? AND lang=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (date_str, lang, limit, offset)
+        ).fetchall()
         if rows:
             return rows
 
+    # Если в БД пусто — фетчим из RSS
     news_data = []
     for feed_url in RSS_FEEDS:
         try:
@@ -64,26 +69,41 @@ def get_or_fetch_news(date_str, lang, offset=0, limit=10):
                 title = entry.get("title", "")
                 link = entry.get("link", "")
                 pub = entry.get("published", "")
-                try: pub_date = date_parser.parse(pub).strftime("%Y-%m-%d")
-                except: pub_date = date.today().isoformat()
+                try:
+                    pub_date = date_parser.parse(pub).strftime("%Y-%m-%d")
+                except:
+                    pub_date = date.today().isoformat()
                 
-                if pub_date != date_str: continue
+                if pub_date != date_str:
+                    continue
+                    
                 summary = entry.get("summary", "")[:250]
 
-                try:
-                    tr = GoogleTranslator(source="auto", target=lang)
-                    t_title = tr.translate(title)
-                    t_sum = tr.translate(summary) if summary else t_title
-                except:
-                    t_title, t_sum = title, summary
+                # 🔥 ФИКС: если язык совпадает — не переводим
+                if lang == "en":
+                    t_title = title
+                    t_sum = summary
+                else:
+                    try:
+                        tr = GoogleTranslator(source="auto", target=lang)
+                        t_title = tr.translate(title)
+                        t_sum = tr.translate(summary) if summary else t_title
+                    except Exception as e:
+                        logging.warning(f"Translation error: {e}")
+                        t_title, t_sum = title, summary
 
+                # Сохраняем в БД (INSERT OR IGNORE защитит от дублей)
                 with sqlite3.connect(DB_PATH) as conn:
-                    conn.execute("INSERT OR IGNORE INTO news (title, link, source, pub_date, original, translated, lang) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                 (title, link, source, pub_date, summary, f"{t_title}|||{t_sum}", lang))
+                    conn.execute(
+                        "INSERT OR IGNORE INTO news (title, link, source, pub_date, original, translated, lang) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (title, link, source, pub_date, summary, f"{t_title}|||{t_sum}", lang)
+                    )
+                
                 news_data.append((t_title, link, source, f"{t_title}|||{t_sum}"))
-                time.sleep(0.6)
+                time.sleep(0.5)  # пауза, чтобы не блокировали
         except Exception as e:
             logging.error(f"Feed error: {e}")
+    
     return news_data
 
 @router.message(Command("start"))
@@ -111,26 +131,43 @@ async def cmd_news(msg: Message):
     news = get_or_fetch_news(today, lang, offset=0, limit=10)
     await show_news_page(msg, chat_id, lang, today, page=1, news=news)
 
-async def show_news_page(msg_or_cb, chat_id, lang, date_str, page, news=None):
-    if not news:
-        news = get_or_fetch_news(date_str, lang, offset=(page-1)*10, limit=10)
+async def show_news_page(msg_or_cb, chat_id, lang, date_str, page):
+    # 🔥 Загружаем ВСЕ новости за дату (для простоты пагинации)
+    all_news = get_or_fetch_news(date_str, lang, offset=0, limit=100)
     
-    if not news:
-        text = "📭 На сегодня новостей нет. Попробуй завтра или смени язык через /start"
+    # Режем на страницы по 10
+    PAGE_SIZE = 10
+    start = (page - 1) * PAGE_SIZE
+    end = start + PAGE_SIZE
+    page_news = all_news[start:end]
+    
+    if not page_news:
+        text = "📭 На этой странице новостей нет."
         kb = None
     else:
-        text = f"📰 Новости на {date_str} ({lang.upper()})\nСтраница {page}\n\n"
-        for i, (title, link, source, translated) in enumerate(news, 1):
+        text = f"📰 Новости на {date_str} ({lang.upper()})\nСтраница {page}/{(len(all_news) + PAGE_SIZE - 1) // PAGE_SIZE}\n\n"
+        for i, (title, link, source, translated) in enumerate(page_news, start + 1):
             t_title, t_sum = translated.split("|||") if "|||" in translated else (title, "")
             text += f"{i}. <b>{t_title}</b>\n{t_sum}\n🔗 <a href='{link}'>Источник</a>\n\n"
-            if len(text) > 3800: break
+            if len(text) > 3800:
+                break  # лимит Телеграма
 
+        # Кнопки пагинации
         kb = InlineKeyboardBuilder()
-        if page > 1: kb.button(text="⬅️ Назад", callback_data=f"news:{page-1}")
-        kb.button(text="➡️ Вперёд", callback_data=f"news:{page+1}")
-        kb.adjust(2)
+        total_pages = (len(all_news) + PAGE_SIZE - 1) // PAGE_SIZE
+        if page > 1:
+            kb.button(text="⬅️ Назад", callback_data=f"news:{page-1}")
+        if page < total_pages:
+            kb.button(text="➡️ Вперёд", callback_data=f"news:{page+1}")
+        if total_pages > 1:
+            kb.adjust(2)
 
-    options = {"text": text, "parse_mode": "HTML", "reply_markup": kb.as_markup() if kb else None, "link_preview_options": LinkPreviewOptions(is_disabled=True)}
+    options = {
+        "text": text,
+        "parse_mode": "HTML",
+        "reply_markup": kb.as_markup() if kb else None,
+        "link_preview_options": LinkPreviewOptions(is_disabled=True)
+    }
     
     if hasattr(msg_or_cb, "answer"):
         await msg_or_cb.answer(**options)
@@ -139,12 +176,12 @@ async def show_news_page(msg_or_cb, chat_id, lang, date_str, page, news=None):
 
 @router.callback_query(F.data.startswith("news:"))
 async def paginate(cb: CallbackQuery):
+    await cb.answer()  # 🔥 Обязательно! Иначе кнопка "зависает"
     page = int(cb.data.split(":")[1])
     chat_id = cb.message.chat.id
     lang = get_user_lang(chat_id)
     today = date.today().isoformat()
-    news = get_or_fetch_news(today, lang, offset=(page-1)*10, limit=10)
-    await show_news_page(cb, chat_id, lang, today, page, news)
+    await show_news_page(cb, chat_id, lang, today, page)
 
 async def on_startup(bot: Bot):
     if WEBHOOK_URL:
